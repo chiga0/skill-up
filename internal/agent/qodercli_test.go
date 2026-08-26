@@ -369,6 +369,9 @@ func TestQoderCLIRun_ParsesJSONUsage(t *testing.T) {
 	if result.SessionID == "" || result.SessionID != rt.lastExecEnv[qoderSessionIDEnv] {
 		t.Fatalf("SessionID = %q, launcher env = %q", result.SessionID, rt.lastExecEnv[qoderSessionIDEnv])
 	}
+	if !strings.Contains(rt.agentCommand, "--session-id "+shellQuote(result.SessionID)) {
+		t.Fatalf("agent command does not pin returned session %q: %q", result.SessionID, rt.agentCommand)
+	}
 	if got := result.Transcript.FinalAssistantMessage(); got != "OK." {
 		t.Fatalf("final transcript message = %q, want OK.", got)
 	}
@@ -377,9 +380,9 @@ func TestQoderCLIRun_ParsesJSONUsage(t *testing.T) {
 func TestBuildQoderRunCmd_WithModel(t *testing.T) {
 	t.Parallel()
 
-	cmd := buildQoderRunCmd("hello", "auto")
+	cmd := buildQoderRunCmd("hello", "auto", "session-123")
 
-	if !strings.Contains(cmd, "qodercli --permission-mode=bypass_permissions --output-format json --model 'auto' -p 'hello'") {
+	if !strings.Contains(cmd, "qodercli --permission-mode=bypass_permissions --output-format json --model 'auto' --session-id 'session-123' -p 'hello'") {
 		t.Fatalf("expected qoder command to include model flag, got %q", cmd)
 	}
 }
@@ -387,12 +390,15 @@ func TestBuildQoderRunCmd_WithModel(t *testing.T) {
 func TestBuildQoderRunCmd_WithoutModel(t *testing.T) {
 	t.Parallel()
 
-	cmd := buildQoderRunCmd("hello", "")
+	cmd := buildQoderRunCmd("hello", "", "session-123")
 	if !strings.Contains(cmd, "--output-format json") {
 		t.Fatalf("expected qoder command to request JSON output, got %q", cmd)
 	}
 	if strings.Contains(cmd, "--model") {
 		t.Fatalf("expected qoder command to omit model flag, got %q", cmd)
+	}
+	if !strings.Contains(cmd, "--session-id 'session-123'") {
+		t.Fatalf("expected qoder command to select the assigned session, got %q", cmd)
 	}
 }
 

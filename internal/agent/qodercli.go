@@ -145,12 +145,13 @@ func (a *QoderCLIAgent) Run(ctx context.Context, rt Runtime, opts ExecOptions, m
 	start := time.Now()
 
 	instruction := BuildInstructionFromMessages(messages)
+	sessionID := uuid.NewString()
 	cmd, promptDelivery, err := deliverPrompt(ctx, rt, opts, instruction, promptCommandBuilder{
 		Inline: func(prompt string) string {
-			return buildQoderRunCmdForBinary(a.profile.binary, prompt, a.appliedModelName(ctx))
+			return buildQoderRunCmdForBinary(a.profile.binary, prompt, a.appliedModelName(ctx), sessionID)
 		},
 		StdinFile: func(path string) string {
-			return buildQoderRunStdinCmdForBinary(a.profile.binary, path, a.appliedModelName(ctx))
+			return buildQoderRunStdinCmdForBinary(a.profile.binary, path, a.appliedModelName(ctx), sessionID)
 		},
 	})
 	if err != nil {
@@ -162,7 +163,6 @@ func (a *QoderCLIAgent) Run(ctx context.Context, rt Runtime, opts ExecOptions, m
 		}, err
 	}
 
-	sessionID := uuid.NewString()
 	envVars := a.qoderRunEnvVars(sessionID)
 	opts = a.mergeExecOptionsEnv(ctx, opts, envVars, a.buildAgentObservabilityAttrs(nil))
 	a.pinQoderSessionEnv(&opts, sessionID)
@@ -228,25 +228,27 @@ func (a *QoderCLIAgent) pinQoderSessionEnv(opts *ExecOptions, sessionID string) 
 	opts.Env[a.profile.sessionEnv] = sessionID
 }
 
-func buildQoderRunCmd(instruction, model string) string {
-	return buildQoderRunCmdForBinary("qodercli", instruction, model)
+func buildQoderRunCmd(instruction, model, sessionID string) string {
+	return buildQoderRunCmdForBinary("qodercli", instruction, model, sessionID)
 }
 
-func buildQoderRunCmdForBinary(binary, instruction, model string) string {
+func buildQoderRunCmdForBinary(binary, instruction, model, sessionID string) string {
 	cmd := binary + " --permission-mode=bypass_permissions" + qoderJSONOutputFlag
 	if model != "" {
 		cmd += " --model " + shellQuote(model)
 	}
+	cmd += " --session-id " + shellQuote(sessionID)
 	cmd += " -p " + shellQuote(instruction)
 
 	return cmd
 }
 
-func buildQoderRunStdinCmdForBinary(binary, promptPath, model string) string {
+func buildQoderRunStdinCmdForBinary(binary, promptPath, model, sessionID string) string {
 	cmd := "cat " + shellQuote(promptPath) + " | " + binary + " --permission-mode=bypass_permissions" + qoderJSONOutputFlag
 	if model != "" {
 		cmd += " --model " + shellQuote(model)
 	}
+	cmd += " --session-id " + shellQuote(sessionID)
 	cmd += " -p -"
 
 	return cmd
