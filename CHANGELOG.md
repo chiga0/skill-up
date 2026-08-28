@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   artifact lookup. `QODER_CN_ACCESS_TOKEN` is accepted as a local secret-manager
   input alias and forwarded to qodercn as `QODERCN_PERSONAL_ACCESS_TOKEN`.
 
+### Fixed
+- The built-in `qwen_code` engine now consumes Qwen's `stream-json` protocol
+  directly instead of reconstructing a run from a workspace session file or
+  unstructured stdout. Missing terminal results, failed terminal results, and
+  unresolved tool calls are reported as engine errors rather than graded as
+  assistant answers.
+
 ## [0.9.1] - 2026-08-20
 
 ### Fixed
