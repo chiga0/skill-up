@@ -89,7 +89,7 @@ func TestBuildQwenCodeRunCmd(t *testing.T) {
 	withModel := buildQwenCodeRunCmd("do it", "qwen3-coder-plus")
 	// Instruction is piped on stdin (not -p, which upstream deprecated), and
 	// the model is passed via -m.
-	for _, want := range []string{"printf '%s' 'do it' | qwen --yolo", "-m 'qwen3-coder-plus'"} {
+	for _, want := range []string{"printf '%s' 'do it' | qwen --yolo --output-format stream-json", "-m 'qwen3-coder-plus'"} {
 		if !strings.Contains(withModel, want) {
 			t.Fatalf("run cmd missing %q:\n%s", want, withModel)
 		}
@@ -110,7 +110,7 @@ func TestQwenCodeRun_BuildsCommandAndMergesEnv(t *testing.T) {
 	rt := &qwenTestRuntime{
 		workspace: t.TempDir(),
 		execResult: runtime.ExecResult{
-			Stdout:   "all done\n",
+			Stdout:   qwenStreamSuccess("session-run", "all done"),
 			ExitCode: 0,
 		},
 	}
@@ -157,6 +157,9 @@ func TestQwenCodeRun_BuildsCommandAndMergesEnv(t *testing.T) {
 	if result.Turns != 1 {
 		t.Fatalf("expected 1 turn, got %d", result.Turns)
 	}
+	if result.SessionID != "session-run" {
+		t.Fatalf("expected stream session id, got %q", result.SessionID)
+	}
 	// On a host-executing runtime (RequiresProcessSandbox=true) the "running
 	// unsandboxed" notice must NOT be hidden — it is the user's signal that
 	// tools run at host privilege.
@@ -173,7 +176,7 @@ func TestQwenCodeRun_SuppressesWarningOnlyWhenRuntimeIsolates(t *testing.T) {
 
 	rt := &qwenTestRuntime{
 		workspace:        t.TempDir(),
-		execResult:       runtime.ExecResult{Stdout: "ok\n", ExitCode: 0},
+		execResult:       runtime.ExecResult{Stdout: qwenStreamSuccess("session-warning", "ok"), ExitCode: 0},
 		noProcessSandbox: true, // runtime isolates execution
 	}
 	ag := NewQwenCodeAgent(Config{ModelName: "qwen3-coder-plus"})
@@ -186,6 +189,134 @@ func TestQwenCodeRun_SuppressesWarningOnlyWhenRuntimeIsolates(t *testing.T) {
 	if rt.lastExecEnv["QWEN_CODE_SUPPRESS_YOLO_WARNING"] != "1" {
 		t.Fatalf("expected the notice to be suppressed on an isolating runtime, env=%v", rt.lastExecEnv)
 	}
+}
+
+func TestParseQwenStreamOutput_ToolLifecycle(t *testing.T) {
+	t.Parallel()
+
+	output := strings.Join([]string{
+		`{"type":"system","subtype":"init","session_id":"session-123"}`,
+		`{"type":"assistant","session_id":"session-123","message":{"content":[{"type":"tool_use","id":"tool-1","name":"skill","input":{"skill":"data-agent-skill"}}],"usage":{"input_tokens":11,"output_tokens":3}}}`,
+		`{"type":"user","session_id":"session-123","message":{"content":[{"type":"tool_result","tool_use_id":"tool-1","content":"skill loaded","is_error":false}]}}`,
+		`{"type":"assistant","session_id":"session-123","message":{"content":[{"type":"text","text":"Workflow completed."}],"usage":{"input_tokens":17,"output_tokens":5}}}`,
+		`{"type":"result","subtype":"success","session_id":"session-123","is_error":false,"result":"Workflow completed.","usage":{"input_tokens":17,"output_tokens":5}}`,
+	}, "\n")
+
+	parsed, err := parseQwenStreamOutput(output, "Run the workflow")
+	if err != nil {
+		t.Fatalf("parse stream output: %v", err)
+	}
+	if parsed.sessionID != "session-123" || parsed.finalMessage != "Workflow completed." {
+		t.Fatalf("unexpected parsed result: %+v", parsed)
+	}
+	if parsed.inputTokens != 17 || parsed.outputTokens != 5 {
+		t.Fatalf("unexpected usage: input=%d output=%d", parsed.inputTokens, parsed.outputTokens)
+	}
+	wantRoles := []transcript.Role{transcript.RoleUser, transcript.RoleToolCall, transcript.RoleToolResult, transcript.RoleAssistant}
+	if len(parsed.transcript) != len(wantRoles) {
+		t.Fatalf("expected %d transcript messages, got %d: %+v", len(wantRoles), len(parsed.transcript), parsed.transcript)
+	}
+	for i, want := range wantRoles {
+		if parsed.transcript[i].Role != want {
+			t.Fatalf("message %d role = %q, want %q", i, parsed.transcript[i].Role, want)
+		}
+	}
+}
+
+func TestParseQwenStreamOutput_TerminalResultIsAuthoritative(t *testing.T) {
+	t.Parallel()
+
+	output := strings.Join([]string{
+		`{"type":"assistant","session_id":"s1","message":{"content":[{"type":"text","text":"Working on it..."}]}}`,
+		`{"type":"result","subtype":"success","session_id":"s1","is_error":false,"result":"Final answer."}`,
+	}, "\n")
+
+	parsed, err := parseQwenStreamOutput(output, "prompt")
+	if err != nil {
+		t.Fatalf("parse stream output: %v", err)
+	}
+	if parsed.finalMessage != "Final answer." {
+		t.Fatalf("final message = %q, want terminal result", parsed.finalMessage)
+	}
+}
+
+func TestParseQwenStreamOutput_FailsClosed(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		output string
+		want   string
+	}{
+		{
+			name:   "missing terminal result",
+			output: `{"type":"assistant","session_id":"s1","message":{"content":[{"type":"tool_use","id":"tool-1","name":"skill","input":{}}]}}`,
+			want:   "terminal result event is missing",
+		},
+		{
+			name: "unresolved tool call",
+			output: strings.Join([]string{
+				`{"type":"assistant","session_id":"s1","message":{"content":[{"type":"tool_use","id":"tool-1","name":"skill","input":{}}]}}`,
+				`{"type":"result","subtype":"success","session_id":"s1","is_error":false,"result":"done"}`,
+			}, "\n"),
+			want: "tool call(s) without results",
+		},
+		{
+			name:   "terminal error",
+			output: `{"type":"result","subtype":"error_during_execution","session_id":"s1","is_error":true,"error":{"message":"provider unavailable"}}`,
+			want:   "provider unavailable",
+		},
+		{
+			name:   "plain text fallback is rejected",
+			output: `[tool_call: skill for skill="data-agent-skill"]`,
+			want:   "decode stream-json event",
+		},
+		{
+			name: "empty terminal result does not reuse progress text",
+			output: strings.Join([]string{
+				`{"type":"assistant","session_id":"s1","message":{"content":[{"type":"text","text":"Working on it..."}]}}`,
+				`{"type":"result","subtype":"success","session_id":"s1","is_error":false,"result":""}`,
+			}, "\n"),
+			want: "no final assistant message",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := parseQwenStreamOutput(tt.output, "prompt")
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want substring %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestQwenCodeRun_RejectsIncompleteStream(t *testing.T) {
+	t.Parallel()
+
+	rt := &qwenTestRuntime{
+		workspace: t.TempDir(),
+		execResult: runtime.ExecResult{
+			Stdout:   `{"type":"assistant","session_id":"session-incomplete","message":{"content":[{"type":"tool_use","id":"tool-1","name":"skill","input":{}}]}}`,
+			ExitCode: 0,
+		},
+	}
+	result, err := NewQwenCodeAgent(Config{}).Run(context.Background(), rt, ExecOptions{}, []transcript.Message{{Role: transcript.RoleUser, Content: "run", Turn: 1}})
+	if err == nil || !strings.Contains(err.Error(), "terminal result event is missing") {
+		t.Fatalf("expected incomplete protocol error, got %v", err)
+	}
+	if result == nil || result.FinalMessage != "" {
+		t.Fatalf("expected diagnostic session result without a fabricated final answer, got %+v", result)
+	}
+}
+
+func qwenStreamSuccess(sessionID, final string) string {
+	return fmt.Sprintf(
+		"{\"type\":\"assistant\",\"session_id\":%q,\"message\":{\"content\":[{\"type\":\"text\",\"text\":%q}]}}\n"+
+			"{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":%q,\"is_error\":false,\"result\":%q}\n",
+		sessionID, final, sessionID, final,
+	)
 }
 
 func TestParseQwenSessionFile(t *testing.T) {
